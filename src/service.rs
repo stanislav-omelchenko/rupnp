@@ -11,11 +11,13 @@ use bytes::Bytes;
 use futures_core::stream::Stream;
 #[cfg(feature = "subscribe")]
 use genawaiter::sync::{Co, Gen};
+#[cfg(feature = "subscribe")]
+use http::header::CONTENT_LENGTH;
 use http_body_util::Empty;
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 #[cfg(feature = "subscribe")]
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
 };
 
@@ -324,30 +326,52 @@ fn propertyset_to_map(input: &str) -> Result<HashMap<String, String>, roxmltree:
 async fn subscribe_stream(listener: TcpListener, co: Co<Result<HashMap<String, String>>>) {
     loop {
         let (mut stream, _) = yield_try!(co => listener.accept().await);
-        let mut lines = BufReader::new(&mut stream).lines();
 
-        let mut input = String::new();
-        let mut is_xml = false;
+        let mut buf_reader = BufReader::new(&mut stream);
 
-        // sometimes the xml is on one line, sometimes on multiple ones.
-        // we dont care about the http stuff before the "<e:propertyset>"
-        while let Ok(Some(line)) = lines.next_line().await {
-            if is_xml || line.starts_with("<e:propertyset") || line.starts_with("<?xml version=\"1.0\"?>") {
-                input.push_str(&line);
-                is_xml = true;
+        let mut header_buffer = String::new();
+        let mut content_length = None;
+
+        while let Ok(n_size) = buf_reader.read_line(&mut header_buffer).await {
+            // Finish reading headers line-by-line on \r\n\r\n
+            if n_size == 0 || header_buffer.trim().is_empty() {
+                header_buffer.clear();
+                break;
             }
 
-            if line.ends_with("</e:propertyset>") {
-                break;
+            let (header_key, header_value) = match header_buffer.split_once(":") {
+                Some(kv) => kv,
+                None => {
+                    continue;
+                }
             };
+
+            if header_key
+                .trim()
+                .eq_ignore_ascii_case(CONTENT_LENGTH.as_str())
+            {
+                content_length = header_value.trim().parse::<usize>().ok();
+            }
+            header_buffer.clear();
         }
 
-        let response = "HTTP/1.1 200 OK\r\n\r\n";
-        let _ = stream.write_all(response.as_bytes()).await;
+        if let Some(content_length) = content_length {
+            let mut buffer = vec![0u8; content_length];
 
-        let hashmap = yield_try!(co => propertyset_to_map(&input));
+            yield_try!(co => buf_reader.read_exact(&mut buffer).await);
 
-        co.yield_(Ok(hashmap)).await;
+            let buffer_str = yield_try!(co => str::from_utf8(&buffer));
+
+            let response = "HTTP/1.1 200 OK\r\n\r\n";
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+
+            let hashmap = yield_try!(co => propertyset_to_map(buffer_str));
+            co.yield_(Ok(hashmap)).await;
+        } else {
+            let _ = stream.shutdown().await;
+            continue;
+        }
     }
 }
 
