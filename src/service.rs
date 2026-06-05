@@ -332,7 +332,7 @@ async fn subscribe_stream(listener: TcpListener, co: Co<Result<HashMap<String, S
         // sometimes the xml is on one line, sometimes on multiple ones.
         // we dont care about the http stuff before the "<e:propertyset>"
         while let Ok(Some(line)) = lines.next_line().await {
-            if is_xml || line.starts_with("<e:propertyset") {
+            if is_xml || line.starts_with("<e:propertyset") || line.starts_with("<?xml version=\"1.0\"?>") {
                 input.push_str(&line);
                 is_xml = true;
             }
